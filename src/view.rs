@@ -89,8 +89,10 @@ impl ViewTransform {
         self.mode = ZoomMode::Free;
     }
 
-    pub fn set_one_to_one(&mut self) {
-        self.zoom = 1.0;
+    /// 100% view at an explicit zoom — `1.0` for logical pixels, or
+    /// `1.0 / pixels_per_point` for physical (device-pixel) 1:1 on HiDPI.
+    pub fn set_one_to_one_at(&mut self, zoom: f32) {
+        self.zoom = zoom;
         self.pan = Vec2::ZERO;
         self.mode = ZoomMode::OneToOne;
     }
@@ -100,9 +102,9 @@ impl ViewTransform {
         self.pan = Vec2::ZERO;
     }
 
-    pub fn toggle_fit_100(&mut self) {
+    pub fn toggle_fit_100(&mut self, one_to_one_zoom: f32) {
         match self.mode {
-            ZoomMode::Fit => self.set_one_to_one(),
+            ZoomMode::Fit => self.set_one_to_one_at(one_to_one_zoom),
             _ => self.set_fit(),
         }
     }

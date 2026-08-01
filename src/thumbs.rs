@@ -122,6 +122,19 @@ impl ThumbLoader {
         self.cache.get(path).cloned()
     }
 
+    /// Drop a path from the cache and bookkeeping (e.g. after the file was
+    /// deleted). A decode already in flight may still re-enter the cache and
+    /// will age out through normal LRU eviction.
+    pub fn remove(&mut self, path: &Path) {
+        if let Some(thumb) = self.cache.remove(path) {
+            self.cache_bytes -= thumb.byte_len;
+        }
+        if let Some(pos) = self.lru.iter().position(|p| p == path) {
+            self.lru.remove(pos);
+        }
+        self.pending.remove(path);
+    }
+
     pub fn poll(&mut self) -> PollOutcome {
         let mut loaded = Vec::new();
         while let Ok(res) = self.res_rx.try_recv() {

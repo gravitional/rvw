@@ -3,8 +3,9 @@
 //! Usage: `rvw [image-path]`
 //! Keys: Left/Right/PgUp/PgDn/Space/Backspace navigate, wheel zooms around
 //! the cursor, =/- zoom around the window centre, double-click toggles
-//! fit/100%, 1 = 100%, 0 = fit, R/Up rotates clockwise, Down rotates
-//! counter-clockwise, T thumbnails, I EXIF panel,
+//! fit/100%, 1 = 100%, 0 = fit, P toggles physical-pixel 1:1, R/Up rotates
+//! clockwise, Down rotates counter-clockwise, Ctrl+C copies the image,
+//! Delete moves the file to the recycle bin, T thumbnails, I EXIF panel,
 //! S/F5 slideshow, [ ] slideshow interval, F1/H help, F11 fullscreen,
 //! Esc exits fullscreen or quits, Ctrl+O opens a file.
 

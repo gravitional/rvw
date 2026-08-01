@@ -138,6 +138,20 @@ impl ImageList {
         self.current()
     }
 
+    /// Remove the current entry; the image after it becomes current (or the
+    /// new last entry if the removed one was the tail). Returns the removed
+    /// path, or `None` for an empty list.
+    pub fn remove_current(&mut self) -> Option<PathBuf> {
+        if self.index >= self.files.len() {
+            return None;
+        }
+        let removed = self.files.remove(self.index);
+        if self.index >= self.files.len() {
+            self.index = self.files.len().saturating_sub(1);
+        }
+        Some(removed)
+    }
+
     /// Paths within `radius` of the current index (wrapping), for prefetch.
     pub fn neighbors(&self, radius: usize) -> Vec<PathBuf> {
         let n = self.files.len();
@@ -215,6 +229,25 @@ mod tests {
         assert!(l.prev().is_none());
         assert!(l.current().is_none());
         assert!(l.neighbors(2).is_empty());
+    }
+
+    #[test]
+    fn remove_current_keeps_next_image() {
+        let mut l = make_list(&["a.png", "b.png", "c.png"], 1);
+        assert_eq!(l.remove_current(), Some(PathBuf::from("b.png")));
+        assert_eq!(l.current(), Some(&PathBuf::from("c.png")));
+        assert_eq!(l.len(), 2);
+    }
+
+    #[test]
+    fn remove_current_tail_backs_up() {
+        let mut l = make_list(&["a.png", "b.png"], 1);
+        assert_eq!(l.remove_current(), Some(PathBuf::from("b.png")));
+        assert_eq!(l.current(), Some(&PathBuf::from("a.png")));
+        // Removing the last entry empties the list.
+        l.remove_current();
+        assert!(l.current().is_none());
+        assert!(l.remove_current().is_none());
     }
 
     #[test]

@@ -18,7 +18,7 @@ use crate::loader::{DecodedImage, Loader, WORKER_COUNT};
 use crate::settings::Settings;
 use crate::slideshow::Slideshow;
 use crate::thumbs::{ThumbLoader, WORKER_COUNT as THUMB_WORKERS};
-use crate::view::ViewTransform;
+use crate::view::{ViewTransform, ZoomMode};
 
 const PREFETCH_RADIUS: usize = 3;
 const OVERLAY_VISIBLE: Duration = Duration::from_secs(3);
@@ -55,6 +55,10 @@ struct Actions {
     slide_faster: bool,
     slide_slower: bool,
     toggle_help: bool,
+    copy: bool,
+    delete: bool,
+    confirm: bool,
+    toggle_physical: bool,
     fullscreen_state: bool,
     dropped: Option<PathBuf>,
     any_activity: bool,
@@ -78,6 +82,10 @@ pub struct RvwApp {
     slideshow: Slideshow,
     exif_rows: Vec<(String, String)>,
     show_help: bool,
+    /// Delete-to-recycle-bin confirmation overlay is showing.
+    confirm_delete: bool,
+    /// Transient toast message (copy/delete feedback) with its start time.
+    notice: Option<(String, Instant)>,
     /// Last drawn image area, for centre-zoom keyboard input.
     image_rect: Option<Rect>,
     last_activity: Instant,
@@ -103,6 +111,8 @@ impl RvwApp {
             settings,
             exif_rows: Vec::new(),
             show_help: false,
+            confirm_delete: false,
+            notice: None,
             image_rect: None,
             last_activity: Instant::now(),
             last_tick: Instant::now(),
@@ -226,6 +236,96 @@ impl RvwApp {
         }
     }
 
+    /// Zoom for the 100% view: `1.0` normally, or `1 / pixels_per_point`
+    /// when physical-pixel mode is on (1 image px = 1 device px on HiDPI).
+    fn one_to_one_zoom(&self, ctx: &egui::Context) -> f32 {
+        if self.settings.physical_pixels {
+            1.0 / ctx.pixels_per_point()
+        } else {
+            1.0
+        }
+    }
+
+    /// Copy the currently displayed frame to the system clipboard (Ctrl+C).
+    fn copy_image_to_clipboard(&mut self) {
+        let Some(cur) = &self.current else { return };
+        let Some(frame) = cur.decoded.frames.get(cur.anim.current_index()) else {
+            return;
+        };
+        let img = arboard::ImageData {
+            width: frame.color.width(),
+            height: frame.color.height(),
+            bytes: std::borrow::Cow::Borrowed(frame.color.as_raw()),
+        };
+        let result = arboard::Clipboard::new().and_then(|mut cb| cb.set_image(img));
+        let msg = match result {
+            Ok(()) => "已复制到剪贴板".to_string(),
+            Err(e) => format!("复制失败: {e}"),
+        };
+        self.notice = Some((msg, Instant::now()));
+    }
+
+    /// Move the current file to the recycle bin, drop it from every cache
+    /// and show the next image (trash crate: SHFileOperation on Windows).
+    fn delete_current(&mut self, ctx: &egui::Context) {
+        let Some(list) = &mut self.list else { return };
+        let Some(path) = list.current().cloned() else { return };
+        match trash::delete(&path) {
+            Ok(()) => {
+                self.loader.remove(&path);
+                self.thumbs.remove(&path);
+                self.thumb_textures.remove(&path);
+                if let Some(list) = &mut self.list {
+                    list.remove_current();
+                }
+                self.notice = Some((
+                    format!("已删除（回收站）: {}", self.current_name),
+                    Instant::now(),
+                ));
+                if self.list.as_ref().is_none_or(|l| l.len() == 0) {
+                    self.list = None;
+                    self.current = None;
+                    self.current_path = None;
+                    self.current_name = String::new();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Title("rvw".to_string()));
+                } else {
+                    self.load_current(ctx);
+                }
+            }
+            Err(e) => {
+                self.notice = Some((format!("删除失败: {e}"), Instant::now()));
+            }
+        }
+    }
+
+    /// Modal delete confirmation drawn on top of everything else.
+    fn draw_delete_confirm(&self, ui: &mut egui::Ui, full: Rect) {
+        let painter = ui.painter_at(full);
+        painter.rect_filled(full, 0.0, Color32::from_black_alpha(160));
+        let panel = Rect::from_center_size(full.center(), Vec2::new(420.0, 110.0));
+        painter.rect_filled(panel, 6.0, Color32::from_gray(30));
+        painter.rect_stroke(
+            panel,
+            6.0,
+            egui::Stroke::new(1.0, Color32::from_gray(80)),
+            egui::StrokeKind::Outside,
+        );
+        painter.text(
+            panel.center_top() + Vec2::new(0.0, 24.0),
+            Align2::CENTER_TOP,
+            format!("删除到回收站？\n{}", self.current_name),
+            FontId::proportional(15.0),
+            Color32::WHITE,
+        );
+        painter.text(
+            panel.center_bottom() + Vec2::new(0.0, -18.0),
+            Align2::CENTER_BOTTOM,
+            "Enter 确认    Esc 取消",
+            FontId::proportional(13.0),
+            Color32::LIGHT_GRAY,
+        );
+    }
+
     fn handle_input(&mut self, ctx: &egui::Context, now: Instant) {
         let a = ctx.input(|i| {
             let mut a = Actions {
@@ -248,6 +348,18 @@ impl RvwApp {
             }
             if i.modifiers.ctrl && i.key_pressed(Key::O) {
                 a.open = true;
+            }
+            if i.modifiers.ctrl && i.key_pressed(Key::C) {
+                a.copy = true;
+            }
+            if i.key_pressed(Key::Delete) {
+                a.delete = true;
+            }
+            if i.key_pressed(Key::Enter) {
+                a.confirm = true;
+            }
+            if i.key_pressed(Key::P) {
+                a.toggle_physical = true;
             }
             if i.key_pressed(Key::Num1) {
                 a.one_to_one = true;
@@ -306,13 +418,38 @@ impl RvwApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!a.fullscreen_state));
         }
         if a.escape {
-            if self.show_help {
+            if self.confirm_delete {
+                self.confirm_delete = false;
+            } else if self.show_help {
                 self.show_help = false;
             } else if a.fullscreen_state {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+        }
+        if a.confirm && self.confirm_delete {
+            self.confirm_delete = false;
+            self.delete_current(ctx);
+        }
+        if a.delete && self.current.is_some() {
+            self.confirm_delete = true;
+        }
+        if a.copy {
+            self.copy_image_to_clipboard();
+        }
+        if a.toggle_physical {
+            self.settings.physical_pixels = !self.settings.physical_pixels;
+            // Re-apply immediately if we are currently at 100%.
+            if self.view.mode == ZoomMode::OneToOne {
+                self.view.set_one_to_one_at(self.one_to_one_zoom(ctx));
+            }
+            let state = if self.settings.physical_pixels {
+                "物理像素 1:1 开"
+            } else {
+                "物理像素 1:1 关"
+            };
+            self.notice = Some((state.to_string(), now));
         }
         if a.next {
             self.go_next(ctx);
@@ -321,7 +458,7 @@ impl RvwApp {
             self.go_prev(ctx);
         }
         if a.one_to_one {
-            self.view.set_one_to_one();
+            self.view.set_one_to_one_at(self.one_to_one_zoom(ctx));
         }
         if a.fit {
             self.view.set_fit();
@@ -410,7 +547,8 @@ impl RvwApp {
 
         // Pointer interactions with the image area.
         if response.double_clicked() {
-            self.view.toggle_fit_100();
+            let z = self.one_to_one_zoom(ui.ctx());
+            self.view.toggle_fit_100(z);
         }
         if response.dragged_by(PointerButton::Primary) {
             self.view.pan_by(response.drag_delta());
@@ -461,8 +599,35 @@ impl RvwApp {
         self.draw_overlay(&painter, rect, zoom, now);
     }
 
-    /// Bottom status bar that fades out after a few idle seconds.
+    /// Bottom status bar that fades out after a few idle seconds, plus the
+    /// transient toast (copy/delete feedback) which ignores the idle fade.
     fn draw_overlay(&mut self, painter: &egui::Painter, rect: Rect, zoom: f32, now: Instant) {
+        // Toast at the top; lives for 2 s regardless of user activity.
+        if let Some((msg, t)) = &self.notice {
+            if now.duration_since(*t) >= Duration::from_secs(2) {
+                self.notice = None;
+            } else {
+                painter
+                    .ctx()
+                    .request_repaint_after(Duration::from_millis(200));
+                let pos = rect.center_top() + Vec2::new(0.0, 16.0);
+                painter.text(
+                    pos + Vec2::new(1.0, 1.0),
+                    Align2::CENTER_TOP,
+                    msg,
+                    FontId::proportional(15.0),
+                    Color32::BLACK,
+                );
+                painter.text(
+                    pos,
+                    Align2::CENTER_TOP,
+                    msg,
+                    FontId::proportional(15.0),
+                    Color32::WHITE,
+                );
+            }
+        }
+
         let elapsed = now.duration_since(self.last_activity);
         let total = OVERLAY_VISIBLE + OVERLAY_FADE;
         // While a slideshow is running the status stays visible.
@@ -635,9 +800,12 @@ impl RvwApp {
             "← / → / PgUp / PgDn / Space / Backspace    上一张 / 下一张",
             "滚轮 / = / -                              缩放（滚轮以光标为中心）",
             "双击 / 0 / 1                              fit ↔ 100%",
+            "P                                         物理像素 1:1 开关（HiDPI）",
             "左键拖拽                                  平移",
             "R / ↑                                     顺时针旋转 90°",
             "↓                                         逆时针旋转 90°",
+            "Ctrl+C                                    复制图片到剪贴板",
+            "Delete                                    删除到回收站",
             "T                                         缩略图栏",
             "I                                         EXIF 面板",
             "S / F5                                    幻灯片 开始/停止",
@@ -780,6 +948,9 @@ impl eframe::App for RvwApp {
 
         if self.show_help {
             self.draw_help(ui, full);
+        }
+        if self.confirm_delete {
+            self.draw_delete_confirm(ui, full);
         }
     }
 

@@ -240,6 +240,20 @@ impl Loader {
         self.pending.contains(path)
     }
 
+    /// Drop a path from the cache and bookkeeping (e.g. after the file was
+    /// deleted). A decode already in flight may still complete and re-enter
+    /// the cache; it ages out through normal LRU eviction.
+    pub fn remove(&mut self, path: &Path) {
+        if let Some(img) = self.cache.remove(path) {
+            self.cache_bytes -= img.byte_len;
+        }
+        if let Some(pos) = self.lru.iter().position(|p| p == path) {
+            self.lru.remove(pos);
+        }
+        self.pending.remove(path);
+        self.errors.remove(path);
+    }
+
     /// Drain finished decodes into the cache; returns the paths that arrived.
     pub fn poll(&mut self) -> Vec<PathBuf> {
         let mut done = Vec::new();

@@ -15,6 +15,9 @@ pub struct Settings {
     pub show_exif: bool,
     /// Slideshow advance interval, seconds (0.5..=30).
     pub slide_interval_secs: f64,
+    /// 100% zoom maps 1 image pixel to 1 physical (device) pixel instead of
+    /// 1 logical point — crisp pixel-peeping on HiDPI monitors.
+    pub physical_pixels: bool,
     /// Last window size in logical points; restored on startup.
     pub window_size: Option<(f32, f32)>,
 }
@@ -25,6 +28,7 @@ impl Default for Settings {
             show_thumbnails: true,
             show_exif: false,
             slide_interval_secs: 3.0,
+            physical_pixels: false,
             window_size: None,
         }
     }
@@ -87,6 +91,7 @@ mod tests {
             show_thumbnails: false,
             show_exif: true,
             slide_interval_secs: 5.5,
+            physical_pixels: true,
             window_size: Some((1280.0, 720.0)),
         };
         save_to(&path, &s).unwrap();
