@@ -6,8 +6,8 @@
 //! fit/100%, 1 = 100%, 0 = fit, P toggles physical-pixel 1:1, R/Up rotates
 //! clockwise, Down rotates counter-clockwise, Ctrl+C copies the image,
 //! Delete moves the file to the recycle bin, T thumbnails, I EXIF panel,
-//! S/F5 slideshow, [ ] slideshow interval, F1/H help, F11 fullscreen,
-//! Esc exits fullscreen or quits, Ctrl+O opens a file.
+//! S/F5 slideshow, X shuffled slideshow, [ ] slideshow interval, F1/H help,
+//! F11 fullscreen, Esc exits fullscreen or quits, Ctrl+O opens a file.
 
 #![windows_subsystem = "windows"]
 

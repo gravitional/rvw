@@ -16,7 +16,7 @@ use crate::exif;
 use crate::imagelist::{ImageList, SUPPORTED_EXTS};
 use crate::loader::{DecodedImage, Loader, WORKER_COUNT};
 use crate::settings::Settings;
-use crate::slideshow::Slideshow;
+use crate::slideshow::{PlayOrder, Slideshow, seed};
 use crate::thumbs::{ThumbLoader, WORKER_COUNT as THUMB_WORKERS};
 use crate::view::{ViewTransform, ZoomMode};
 
@@ -52,6 +52,7 @@ struct Actions {
     toggle_thumbs: bool,
     toggle_exif: bool,
     toggle_slideshow: bool,
+    toggle_shuffle: bool,
     slide_faster: bool,
     slide_slower: bool,
     toggle_help: bool,
@@ -80,6 +81,8 @@ pub struct RvwApp {
     view: ViewTransform,
     settings: Settings,
     slideshow: Slideshow,
+    /// Shuffled playback order while random slideshow mode is on.
+    play_order: Option<PlayOrder>,
     exif_rows: Vec<(String, String)>,
     show_help: bool,
     /// Delete-to-recycle-bin confirmation overlay is showing.
@@ -108,6 +111,7 @@ impl RvwApp {
             error: None,
             view: ViewTransform::new(),
             slideshow: Slideshow::new(Duration::from_secs_f64(settings.slide_interval_secs)),
+            play_order: None,
             settings,
             exif_rows: Vec::new(),
             show_help: false,
@@ -128,11 +132,25 @@ impl RvwApp {
             Some(list) => {
                 self.list = Some(list);
                 self.load_current(ctx);
+                self.rebuild_play_order();
             }
             None => {
                 self.error = Some(format!("无法打开图片: {}", path.display()));
             }
         }
+    }
+
+    /// Rebuild the shuffled playback order from the current position.
+    /// Called whenever the list or current index changes for any reason
+    /// other than a shuffle-mode slideshow advance.
+    fn rebuild_play_order(&mut self) {
+        self.play_order = if self.settings.slideshow_shuffle {
+            self.list
+                .as_ref()
+                .and_then(|l| PlayOrder::new(l.len(), l.index, seed()))
+        } else {
+            None
+        };
     }
 
     /// Start showing `list.current()`: instant from cache, else background.
@@ -205,6 +223,7 @@ impl RvwApp {
         }
         if self.list.is_some() {
             self.load_current(ctx);
+            self.rebuild_play_order();
         }
     }
 
@@ -214,6 +233,23 @@ impl RvwApp {
         }
         if self.list.is_some() {
             self.load_current(ctx);
+            self.rebuild_play_order();
+        }
+    }
+
+    /// Slideshow advance: shuffled order when random mode is on.
+    fn slide_advance(&mut self, ctx: &egui::Context) {
+        let shuffled = self
+            .settings
+            .slideshow_shuffle
+            .then(|| self.play_order.as_mut().map(|po| po.advance(seed())))
+            .flatten();
+        match (shuffled, &mut self.list) {
+            (Some(idx), Some(list)) if idx < list.files.len() => {
+                list.index = idx;
+                self.load_current(ctx);
+            }
+            _ => self.go_next(ctx),
         }
     }
 
@@ -269,7 +305,9 @@ impl RvwApp {
     /// and show the next image (trash crate: SHFileOperation on Windows).
     fn delete_current(&mut self, ctx: &egui::Context) {
         let Some(list) = &mut self.list else { return };
-        let Some(path) = list.current().cloned() else { return };
+        let Some(path) = list.current().cloned() else {
+            return;
+        };
         match trash::delete(&path) {
             Ok(()) => {
                 self.loader.remove(&path);
@@ -291,6 +329,7 @@ impl RvwApp {
                 } else {
                     self.load_current(ctx);
                 }
+                self.rebuild_play_order();
             }
             Err(e) => {
                 self.notice = Some((format!("删除失败: {e}"), Instant::now()));
@@ -389,6 +428,9 @@ impl RvwApp {
             }
             if i.key_pressed(Key::S) || i.key_pressed(Key::F5) {
                 a.toggle_slideshow = true;
+            }
+            if i.key_pressed(Key::X) {
+                a.toggle_shuffle = true;
             }
             if i.key_pressed(Key::OpenBracket) {
                 a.slide_faster = true;
@@ -489,6 +531,16 @@ impl RvwApp {
         }
         if a.toggle_slideshow {
             self.slideshow.toggle();
+        }
+        if a.toggle_shuffle {
+            self.settings.slideshow_shuffle = !self.settings.slideshow_shuffle;
+            self.rebuild_play_order();
+            let state = if self.settings.slideshow_shuffle {
+                "随机播放 开"
+            } else {
+                "随机播放 关"
+            };
+            self.notice = Some((state.to_string(), now));
         }
         if a.slide_faster {
             self.slideshow.adjust(-1);
@@ -662,8 +714,13 @@ impl RvwApp {
         );
         if self.slideshow.active {
             text.push_str(&format!(
-                "    ▶ 幻灯片 {:.1}s",
-                self.slideshow.interval().as_secs_f64()
+                "    ▶ 幻灯片 {:.1}s{}",
+                self.slideshow.interval().as_secs_f64(),
+                if self.settings.slideshow_shuffle {
+                    " 随机"
+                } else {
+                    ""
+                }
             ));
         }
 
@@ -755,6 +812,7 @@ impl RvwApp {
                 }
             }
             self.load_current(ui.ctx());
+            self.rebuild_play_order();
         }
     }
 
@@ -809,6 +867,7 @@ impl RvwApp {
             "T                                         缩略图栏",
             "I                                         EXIF 面板",
             "S / F5                                    幻灯片 开始/停止",
+            "X                                         幻灯片随机播放 开/关",
             "[ / ]                                     幻灯片间隔 -/+",
             "Ctrl+O                                    打开图片",
             "F11                                       全屏",
@@ -892,7 +951,7 @@ impl eframe::App for RvwApp {
         // Slideshow clock.
         if self.slideshow.active {
             if self.slideshow.tick(dt) {
-                self.go_next(ctx);
+                self.slide_advance(ctx);
             }
             ctx.request_repaint_after(self.slideshow.time_to_next().max(Duration::from_millis(16)));
         }
