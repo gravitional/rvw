@@ -98,8 +98,14 @@ impl ImageList {
             .filter(|p| p.is_file() && is_supported(p))
             .collect();
         files.sort_by(|a, b| {
-            let fa = a.file_name().map(|s| s.to_string_lossy()).unwrap_or_default();
-            let fb = b.file_name().map(|s| s.to_string_lossy()).unwrap_or_default();
+            let fa = a
+                .file_name()
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default();
+            let fb = b
+                .file_name()
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default();
             natural_cmp(&fa, &fb).then_with(|| a.cmp(b))
         });
         let index = files.iter().position(|p| same_file(p, path))?;

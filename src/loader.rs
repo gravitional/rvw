@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -84,10 +84,7 @@ fn decode_static(path: &Path) -> Result<DecodedImage, String> {
     let (w, h) = rgba.dimensions();
     Ok(DecodedImage {
         frames: vec![DecodedFrame {
-            color: ColorImage::from_rgba_unmultiplied(
-                [w as usize, h as usize],
-                rgba.as_raw(),
-            ),
+            color: ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw()),
             delay: Duration::ZERO,
         }],
         width: w,
@@ -141,11 +138,8 @@ fn collect_frames(raw: image::Frames) -> Result<DecodedImage, String> {
                 p.buf.as_raw(),
             )
         } else {
-            let mut canvas = image::RgbaImage::from_pixel(
-                canvas_w,
-                canvas_h,
-                image::Rgba([0, 0, 0, 0]),
-            );
+            let mut canvas =
+                image::RgbaImage::from_pixel(canvas_w, canvas_h, image::Rgba([0, 0, 0, 0]));
             image::imageops::overlay(&mut canvas, &p.buf, i64::from(p.left), i64::from(p.top));
             ColorImage::from_rgba_unmultiplied(
                 [canvas_w as usize, canvas_h as usize],
@@ -190,19 +184,21 @@ impl Loader {
             let rx = Arc::clone(&shared_rx);
             let tx = res_tx.clone();
             let ctx = ctx.clone();
-            thread::spawn(move || loop {
-                let path = match rx.lock() {
-                    Ok(guard) => match guard.recv() {
-                        Ok(p) => p,
-                        Err(_) => break, // requester dropped
-                    },
-                    Err(_) => break,
-                };
-                let result = decode_file(&path);
-                if tx.send(LoadResult { path, result }).is_err() {
-                    break;
+            thread::spawn(move || {
+                loop {
+                    let path = match rx.lock() {
+                        Ok(guard) => match guard.recv() {
+                            Ok(p) => p,
+                            Err(_) => break, // requester dropped
+                        },
+                        Err(_) => break,
+                    };
+                    let result = decode_file(&path);
+                    if tx.send(LoadResult { path, result }).is_err() {
+                        break;
+                    }
+                    ctx.request_repaint();
                 }
-                ctx.request_repaint();
             });
         }
         Loader {
@@ -309,9 +305,8 @@ mod tests {
     fn decodes_generated_png() {
         let dir = temp_dir("png");
         let path = dir.join("test.png");
-        let img = image::RgbaImage::from_fn(16, 12, |x, y| {
-            image::Rgba([x as u8, y as u8, 128, 255])
-        });
+        let img =
+            image::RgbaImage::from_fn(16, 12, |x, y| image::Rgba([x as u8, y as u8, 128, 255]));
         img.save(&path).unwrap();
 
         let decoded = decode_file(&path).unwrap();
@@ -329,13 +324,11 @@ mod tests {
         {
             let file = std::fs::File::create(&path).unwrap();
             let mut enc = image::codecs::gif::GifEncoder::new(file);
-            enc.set_repeat(image::codecs::gif::Repeat::Infinite).unwrap();
+            enc.set_repeat(image::codecs::gif::Repeat::Infinite)
+                .unwrap();
             for i in 0..3u8 {
-                let frame_img = image::RgbaImage::from_pixel(
-                    8,
-                    8,
-                    image::Rgba([i * 80, 0, 255 - i * 80, 255]),
-                );
+                let frame_img =
+                    image::RgbaImage::from_pixel(8, 8, image::Rgba([i * 80, 0, 255 - i * 80, 255]));
                 let frame = image::Frame::from_parts(
                     frame_img,
                     0,

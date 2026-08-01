@@ -2,15 +2,23 @@
 //!
 //! Usage: `rvw [image-path]`
 //! Keys: Left/Right/PgUp/PgDn/Space/Backspace navigate, wheel zooms around
-//! the cursor, double-click toggles fit/100%, 1 = 100%, 0 = fit, R rotates,
-//! F11 fullscreen, Esc exits fullscreen or quits, Ctrl+O opens a file.
+//! the cursor, =/- zoom around the window centre, double-click toggles
+//! fit/100%, 1 = 100%, 0 = fit, R/Up rotates clockwise, Down rotates
+//! counter-clockwise, T thumbnails, I EXIF panel,
+//! S/F5 slideshow, [ ] slideshow interval, F1/H help, F11 fullscreen,
+//! Esc exits fullscreen or quits, Ctrl+O opens a file.
 
 #![windows_subsystem = "windows"]
 
 mod animation;
 mod app;
+mod exif;
+mod fonts;
 mod imagelist;
 mod loader;
+mod settings;
+mod slideshow;
+mod thumbs;
 mod view;
 
 use std::path::PathBuf;
@@ -22,19 +30,25 @@ fn main() -> eframe::Result<()> {
         .nth(1)
         .map(PathBuf::from)
         .filter(|p| p.exists());
+    let settings = settings::load();
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("rvw")
+        .with_drag_and_drop(true);
+    viewport = match settings.window_size {
+        Some((w, h)) => viewport.with_inner_size([w, h]),
+        None => viewport.with_inner_size([1024.0, 768.0]),
+    };
 
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
-        viewport: egui::ViewportBuilder::default()
-            .with_title("rvw")
-            .with_inner_size([1024.0, 768.0])
-            .with_drag_and_drop(true),
+        viewport,
         ..Default::default()
     };
 
     eframe::run_native(
         "rvw",
         options,
-        Box::new(move |cc| Ok(Box::new(app::RvwApp::new(cc, initial)))),
+        Box::new(move |cc| Ok(Box::new(app::RvwApp::new(cc, initial, settings)))),
     )
 }

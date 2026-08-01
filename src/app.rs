@@ -1,5 +1,6 @@
-//! Application state, the eframe update loop and all input handling.
+//! Application state, the eframe logic/ui split and all input handling.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -7,17 +8,26 @@ use std::time::{Duration, Instant};
 use eframe::egui::emath::Rot2;
 use eframe::egui::epaint::{Mesh, Vertex};
 use eframe::egui::{
-    self, Align2, Color32, FontId, Key, PointerButton, Pos2, Rect, Sense, Vec2,
+    self, Align, Align2, Color32, FontId, Key, PointerButton, Pos2, Rect, Sense, Vec2,
 };
 
 use crate::animation::Animation;
+use crate::exif;
 use crate::imagelist::{ImageList, SUPPORTED_EXTS};
 use crate::loader::{DecodedImage, Loader, WORKER_COUNT};
+use crate::settings::Settings;
+use crate::slideshow::Slideshow;
+use crate::thumbs::{ThumbLoader, WORKER_COUNT as THUMB_WORKERS};
 use crate::view::ViewTransform;
 
-const PREFETCH_RADIUS: usize = 2;
+const PREFETCH_RADIUS: usize = 3;
 const OVERLAY_VISIBLE: Duration = Duration::from_secs(3);
 const OVERLAY_FADE: Duration = Duration::from_secs(1);
+/// Keyboard zoom step, matching one wheel notch (~1.27x).
+const ZOOM_STEP: f32 = 1.25;
+const THUMB_CELL: f32 = 132.0;
+const THUMB_BAR_H: f32 = 148.0;
+const EXIF_PANEL_W: f32 = 240.0;
 
 struct CurrentImage {
     #[allow(dead_code)] // kept alive so the cache entry stays referenced
@@ -34,8 +44,17 @@ struct Actions {
     one_to_one: bool,
     fit: bool,
     rotate: bool,
+    rotate_ccw: bool,
+    zoom_in: bool,
+    zoom_out: bool,
     fullscreen_toggle: bool,
     escape: bool,
+    toggle_thumbs: bool,
+    toggle_exif: bool,
+    toggle_slideshow: bool,
+    slide_faster: bool,
+    slide_slower: bool,
+    toggle_help: bool,
     fullscreen_state: bool,
     dropped: Option<PathBuf>,
     any_activity: bool,
@@ -44,26 +63,47 @@ struct Actions {
 pub struct RvwApp {
     list: Option<ImageList>,
     loader: Loader,
+    thumbs: ThumbLoader,
+    thumb_textures: HashMap<PathBuf, egui::TextureHandle>,
+    /// Scroll the thumbnail bar so the current cell becomes visible.
+    thumb_scroll_pending: bool,
     /// Path we are waiting on the loader for, if any.
     pending_path: Option<PathBuf>,
     current: Option<CurrentImage>,
+    current_path: Option<PathBuf>,
     current_name: String,
     error: Option<String>,
     view: ViewTransform,
+    settings: Settings,
+    slideshow: Slideshow,
+    exif_rows: Vec<(String, String)>,
+    show_help: bool,
+    /// Last drawn image area, for centre-zoom keyboard input.
+    image_rect: Option<Rect>,
     last_activity: Instant,
     last_tick: Instant,
 }
 
 impl RvwApp {
-    pub fn new(cc: &eframe::CreationContext, initial: Option<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext, initial: Option<PathBuf>, settings: Settings) -> Self {
+        crate::fonts::install(&cc.egui_ctx);
         let mut app = RvwApp {
             list: None,
             loader: Loader::new(WORKER_COUNT, cc.egui_ctx.clone()),
+            thumbs: ThumbLoader::new(THUMB_WORKERS, cc.egui_ctx.clone()),
+            thumb_textures: HashMap::new(),
+            thumb_scroll_pending: false,
             pending_path: None,
             current: None,
+            current_path: None,
             current_name: String::new(),
             error: None,
             view: ViewTransform::new(),
+            slideshow: Slideshow::new(Duration::from_secs_f64(settings.slide_interval_secs)),
+            settings,
+            exif_rows: Vec::new(),
+            show_help: false,
+            image_rect: None,
             last_activity: Instant::now(),
             last_tick: Instant::now(),
         };
@@ -88,11 +128,14 @@ impl RvwApp {
     /// Start showing `list.current()`: instant from cache, else background.
     fn load_current(&mut self, ctx: &egui::Context) {
         let Some(list) = &self.list else { return };
-        let Some(path) = list.current().cloned() else { return };
+        let Some(path) = list.current().cloned() else {
+            return;
+        };
         self.current = None;
         self.pending_path = None;
         self.error = None;
         self.view.reset();
+        self.current_path = Some(path.clone());
         self.current_name = path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -101,6 +144,7 @@ impl RvwApp {
             "{} - rvw",
             self.current_name
         )));
+        self.thumb_scroll_pending = true;
         if let Some(img) = self.loader.get(&path) {
             self.set_current(ctx, img);
         } else {
@@ -131,6 +175,11 @@ impl RvwApp {
             })
             .collect();
         let anim = Animation::new(img.frames.iter().map(|f| f.delay).collect());
+        if self.settings.show_exif {
+            if let Some(path) = &self.current_path {
+                self.exif_rows = exif::read_exif_rows(path, img.width, img.height);
+            }
+        }
         self.current = Some(CurrentImage {
             decoded: img,
             textures,
@@ -138,6 +187,43 @@ impl RvwApp {
         });
         self.pending_path = None;
         self.last_tick = Instant::now();
+    }
+
+    fn go_next(&mut self, ctx: &egui::Context) {
+        if let Some(list) = &mut self.list {
+            list.next();
+        }
+        if self.list.is_some() {
+            self.load_current(ctx);
+        }
+    }
+
+    fn go_prev(&mut self, ctx: &egui::Context) {
+        if let Some(list) = &mut self.list {
+            list.prev();
+        }
+        if self.list.is_some() {
+            self.load_current(ctx);
+        }
+    }
+
+    /// Keyboard zoom around the window (image area) centre.
+    fn zoom_key(&mut self, in_: bool) {
+        let img = self
+            .current
+            .as_ref()
+            .map(|c| Vec2::new(c.decoded.width as f32, c.decoded.height as f32));
+        if let (Some(rect), Some(img)) = (self.image_rect, img) {
+            let factor = if in_ { ZOOM_STEP } else { 1.0 / ZOOM_STEP };
+            self.view
+                .zoom_at(rect.center(), rect.center(), factor, img, rect.size());
+        }
+    }
+
+    fn refresh_exif(&mut self) {
+        if let (Some(path), Some(cur)) = (&self.current_path, &self.current) {
+            self.exif_rows = exif::read_exif_rows(path, cur.decoded.width, cur.decoded.height);
+        }
     }
 
     fn handle_input(&mut self, ctx: &egui::Context, now: Instant) {
@@ -148,10 +234,16 @@ impl RvwApp {
                 any_activity: !i.raw.events.is_empty(),
                 ..Default::default()
             };
-            if i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::PageDown) || i.key_pressed(Key::Space) {
+            if i.key_pressed(Key::ArrowRight)
+                || i.key_pressed(Key::PageDown)
+                || i.key_pressed(Key::Space)
+            {
                 a.next = true;
             }
-            if i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::PageUp) || i.key_pressed(Key::Backspace) {
+            if i.key_pressed(Key::ArrowLeft)
+                || i.key_pressed(Key::PageUp)
+                || i.key_pressed(Key::Backspace)
+            {
                 a.prev = true;
             }
             if i.modifiers.ctrl && i.key_pressed(Key::O) {
@@ -163,8 +255,37 @@ impl RvwApp {
             if i.key_pressed(Key::Num0) {
                 a.fit = true;
             }
-            if i.key_pressed(Key::R) {
+            if i.key_pressed(Key::R) || i.key_pressed(Key::ArrowUp) {
                 a.rotate = true;
+            }
+            if i.key_pressed(Key::ArrowDown) {
+                a.rotate_ccw = true;
+            }
+            // egui-winit maps NumpadAdd -> Plus and NumpadSubtract -> Minus,
+            // so these cover both the main row and the numpad.
+            if i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals) {
+                a.zoom_in = true;
+            }
+            if i.key_pressed(Key::Minus) {
+                a.zoom_out = true;
+            }
+            if i.key_pressed(Key::T) {
+                a.toggle_thumbs = true;
+            }
+            if i.key_pressed(Key::I) {
+                a.toggle_exif = true;
+            }
+            if i.key_pressed(Key::S) || i.key_pressed(Key::F5) {
+                a.toggle_slideshow = true;
+            }
+            if i.key_pressed(Key::OpenBracket) {
+                a.slide_faster = true;
+            }
+            if i.key_pressed(Key::CloseBracket) {
+                a.slide_slower = true;
+            }
+            if i.key_pressed(Key::F1) || i.key_pressed(Key::H) {
+                a.toggle_help = true;
             }
             if i.key_pressed(Key::F11) {
                 a.fullscreen_toggle = true;
@@ -178,31 +299,26 @@ impl RvwApp {
         if a.any_activity {
             self.last_activity = now;
         }
+        if a.toggle_help {
+            self.show_help = !self.show_help;
+        }
         if a.fullscreen_toggle {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!a.fullscreen_state));
         }
         if a.escape {
-            if a.fullscreen_state {
+            if self.show_help {
+                self.show_help = false;
+            } else if a.fullscreen_state {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
         if a.next {
-            if let Some(list) = &mut self.list {
-                list.next();
-            }
-            if self.list.is_some() {
-                self.load_current(ctx);
-            }
+            self.go_next(ctx);
         }
         if a.prev {
-            if let Some(list) = &mut self.list {
-                list.prev();
-            }
-            if self.list.is_some() {
-                self.load_current(ctx);
-            }
+            self.go_prev(ctx);
         }
         if a.one_to_one {
             self.view.set_one_to_one();
@@ -212,6 +328,36 @@ impl RvwApp {
         }
         if a.rotate {
             self.view.rotate_cw();
+        }
+        if a.rotate_ccw {
+            self.view.rotate_ccw();
+        }
+        if a.zoom_in {
+            self.zoom_key(true);
+        }
+        if a.zoom_out {
+            self.zoom_key(false);
+        }
+        if a.toggle_thumbs {
+            self.settings.show_thumbnails = !self.settings.show_thumbnails;
+            if self.settings.show_thumbnails {
+                self.thumb_scroll_pending = true;
+            }
+        }
+        if a.toggle_exif {
+            self.settings.show_exif = !self.settings.show_exif;
+            if self.settings.show_exif {
+                self.refresh_exif();
+            }
+        }
+        if a.toggle_slideshow {
+            self.slideshow.toggle();
+        }
+        if a.slide_faster {
+            self.slideshow.adjust(-1);
+        }
+        if a.slide_slower {
+            self.slideshow.adjust(1);
         }
         if let Some(path) = a.dropped {
             self.open_path(ctx, path);
@@ -226,14 +372,18 @@ impl RvwApp {
         }
     }
 
-    fn draw_image_area(&mut self, ui: &mut egui::Ui, now: Instant) {
-        let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-        let painter = ui.painter();
+    fn draw_image_area(&mut self, ui: &mut egui::Ui, rect: Rect, now: Instant) {
+        self.image_rect = Some(rect);
+        let response = ui.interact(rect, ui.id().with("image_area"), Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
 
         let tex_and_size = self.current.as_ref().and_then(|c| {
-            c.textures
-                .get(c.anim.current_index())
-                .map(|t| (t.id(), Vec2::new(c.decoded.width as f32, c.decoded.height as f32)))
+            c.textures.get(c.anim.current_index()).map(|t| {
+                (
+                    t.id(),
+                    Vec2::new(c.decoded.width as f32, c.decoded.height as f32),
+                )
+            })
         });
 
         let Some((tex_id, img_size)) = tex_and_size else {
@@ -244,7 +394,7 @@ impl RvwApp {
                 ("加载中…".to_string(), Color32::GRAY)
             } else {
                 (
-                    "拖入图片到窗口，或按 Ctrl+O 打开".to_string(),
+                    "拖入图片到窗口，或按 Ctrl+O 打开\n按 F1 查看快捷键".to_string(),
                     Color32::GRAY,
                 )
             };
@@ -308,24 +458,21 @@ impl RvwApp {
         mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
         painter.add(egui::Shape::mesh(mesh));
 
-        self.draw_overlay(painter, rect, zoom, now);
+        self.draw_overlay(&painter, rect, zoom, now);
     }
 
     /// Bottom status bar that fades out after a few idle seconds.
-    fn draw_overlay(
-        &mut self,
-        painter: &egui::Painter,
-        rect: Rect,
-        zoom: f32,
-        now: Instant,
-    ) {
+    fn draw_overlay(&mut self, painter: &egui::Painter, rect: Rect, zoom: f32, now: Instant) {
         let elapsed = now.duration_since(self.last_activity);
         let total = OVERLAY_VISIBLE + OVERLAY_FADE;
-        if elapsed >= total {
+        // While a slideshow is running the status stays visible.
+        if elapsed >= total && !self.slideshow.active {
             return;
         }
-        painter.ctx().request_repaint_after(Duration::from_millis(100));
-        let alpha = if elapsed <= OVERLAY_VISIBLE {
+        painter
+            .ctx()
+            .request_repaint_after(Duration::from_millis(100));
+        let alpha = if elapsed <= OVERLAY_VISIBLE || self.slideshow.active {
             1.0
         } else {
             1.0 - (elapsed - OVERLAY_VISIBLE).as_secs_f32() / OVERLAY_FADE.as_secs_f32()
@@ -339,7 +486,7 @@ impl RvwApp {
             .as_ref()
             .map(|c| (c.decoded.width, c.decoded.height))
             .unwrap_or((0, 0));
-        let text = format!(
+        let mut text = format!(
             "{}    {}/{}    {}×{}    {:.0}%",
             self.current_name,
             pos,
@@ -348,6 +495,12 @@ impl RvwApp {
             h,
             zoom * 100.0
         );
+        if self.slideshow.active {
+            text.push_str(&format!(
+                "    ▶ 幻灯片 {:.1}s",
+                self.slideshow.interval().as_secs_f64()
+            ));
+        }
 
         let bar_h = 26.0;
         let bar = Rect::from_min_max(
@@ -364,10 +517,171 @@ impl RvwApp {
             Color32::from_white_alpha(a(255)),
         );
     }
+
+    /// Bottom thumbnail strip: lazy-loaded, click to jump, auto-scrolls.
+    fn draw_thumb_bar(&mut self, ui: &mut egui::Ui, bar: Rect) {
+        ui.painter_at(bar)
+            .rect_filled(bar, 0.0, Color32::from_gray(16));
+
+        let Some(list) = &self.list else { return };
+        let files = &list.files;
+        let current = list.index;
+        let thumbs = &mut self.thumbs;
+        let textures = &mut self.thumb_textures;
+        let mut scroll_pending = self.thumb_scroll_pending;
+        let mut clicked: Option<usize> = None;
+
+        let mut builder = egui::UiBuilder::new().max_rect(bar);
+        builder.layout = Some(egui::Layout::left_to_right(Align::Center));
+        ui.scope_builder(builder, |ui| {
+            egui::ScrollArea::horizontal()
+                .id_salt("thumb_bar")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.horizontal(|ui| {
+                        for (i, path) in files.iter().enumerate() {
+                            let (cell, resp) =
+                                ui.allocate_exact_size(Vec2::splat(THUMB_CELL), Sense::click());
+                            if resp.clicked() {
+                                clicked = Some(i);
+                            }
+                            if i == current && scroll_pending {
+                                resp.scroll_to_me(Some(Align::Center));
+                                scroll_pending = false;
+                            }
+                            if !ui.is_rect_visible(cell) {
+                                continue;
+                            }
+                            thumbs.request(path);
+                            let painter = ui.painter();
+                            if let Some(tex) = textures.get(path) {
+                                // Centre the aspect-preserving thumb in the cell.
+                                let size = tex.size_vec2();
+                                let scale = (128.0 / size.x).min(128.0 / size.y);
+                                let dest = Rect::from_center_size(cell.center(), size * scale);
+                                painter.image(
+                                    tex.id(),
+                                    dest,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            } else {
+                                painter.rect_filled(cell.shrink(4.0), 2.0, Color32::from_gray(40));
+                            }
+                            if i == current {
+                                painter.rect_stroke(
+                                    cell.shrink(1.0),
+                                    2.0,
+                                    egui::Stroke::new(2.0, Color32::from_rgb(100, 160, 255)),
+                                    egui::StrokeKind::Outside,
+                                );
+                            }
+                        }
+                    });
+                });
+        });
+
+        self.thumb_scroll_pending = scroll_pending;
+        if let Some(i) = clicked {
+            if let Some(list) = &mut self.list {
+                if i < list.files.len() {
+                    list.index = i;
+                }
+            }
+            self.load_current(ui.ctx());
+        }
+    }
+
+    /// Right-side EXIF panel.
+    fn draw_exif_panel(&self, ui: &mut egui::Ui, rect: Rect) {
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, Color32::from_gray(20));
+        let x = rect.left() + 12.0;
+        let mut y = rect.top() + 12.0;
+        painter.text(
+            Pos2::new(x, y),
+            Align2::LEFT_TOP,
+            "EXIF",
+            FontId::proportional(15.0),
+            Color32::WHITE,
+        );
+        y += 30.0;
+        for (label, value) in &self.exif_rows {
+            painter.text(
+                Pos2::new(x, y),
+                Align2::LEFT_TOP,
+                label,
+                FontId::proportional(13.0),
+                Color32::GRAY,
+            );
+            painter.text(
+                Pos2::new(x + 72.0, y),
+                Align2::LEFT_TOP,
+                value,
+                FontId::proportional(13.0),
+                Color32::LIGHT_GRAY,
+            );
+            y += 22.0;
+        }
+    }
+
+    /// Centred keyboard-shortcut help overlay (F1 / H).
+    fn draw_help(&self, ui: &mut egui::Ui, full: Rect) {
+        let painter = ui.painter_at(full);
+        painter.rect_filled(full, 0.0, Color32::from_black_alpha(160));
+
+        const LINES: &[&str] = &[
+            "← / → / PgUp / PgDn / Space / Backspace    上一张 / 下一张",
+            "滚轮 / = / -                              缩放（滚轮以光标为中心）",
+            "双击 / 0 / 1                              fit ↔ 100%",
+            "左键拖拽                                  平移",
+            "R / ↑                                     顺时针旋转 90°",
+            "↓                                         逆时针旋转 90°",
+            "T                                         缩略图栏",
+            "I                                         EXIF 面板",
+            "S / F5                                    幻灯片 开始/停止",
+            "[ / ]                                     幻灯片间隔 -/+",
+            "Ctrl+O                                    打开图片",
+            "F11                                       全屏",
+            "F1 / H                                    帮助",
+            "Esc                                       退出全屏 / 退出",
+        ];
+        let line_h = 24.0;
+        let width = 560.0;
+        let height = 60.0 + LINES.len() as f32 * line_h;
+        let panel = Rect::from_center_size(full.center(), Vec2::new(width, height));
+        painter.rect_filled(panel, 6.0, Color32::from_gray(30));
+        painter.rect_stroke(
+            panel,
+            6.0,
+            egui::Stroke::new(1.0, Color32::from_gray(80)),
+            egui::StrokeKind::Outside,
+        );
+        let mut y = panel.top() + 16.0;
+        painter.text(
+            Pos2::new(panel.left() + 20.0, y),
+            Align2::LEFT_TOP,
+            "快捷键",
+            FontId::proportional(17.0),
+            Color32::WHITE,
+        );
+        y += 36.0;
+        for line in LINES {
+            painter.text(
+                Pos2::new(panel.left() + 20.0, y),
+                Align2::LEFT_TOP,
+                line,
+                FontId::monospace(13.0),
+                Color32::LIGHT_GRAY,
+            );
+            y += line_h;
+        }
+    }
 }
 
 impl eframe::App for RvwApp {
-    /// Non-painting work: loader results, input, animation clock.
+    /// Non-painting work: loader results, input, slideshow/animation clocks.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick);
@@ -389,7 +703,31 @@ impl eframe::App for RvwApp {
             }
         }
 
+        // Receive thumbnails; upload/drop the matching GPU textures.
+        let outcome = self.thumbs.poll();
+        for path in outcome.loaded {
+            if let Some(thumb) = self.thumbs.get(&path) {
+                let tex = ctx.load_texture(
+                    format!("thumb:{}", path.display()),
+                    thumb.color.clone(),
+                    egui::TextureOptions::LINEAR,
+                );
+                self.thumb_textures.insert(path, tex);
+            }
+        }
+        for path in outcome.evicted {
+            self.thumb_textures.remove(&path);
+        }
+
         self.handle_input(ctx, now);
+
+        // Slideshow clock.
+        if self.slideshow.active {
+            if self.slideshow.tick(dt) {
+                self.go_next(ctx);
+            }
+            ctx.request_repaint_after(self.slideshow.time_to_next().max(Duration::from_millis(16)));
+        }
 
         // Advance animations; schedule the next frame precisely.
         if let Some(cur) = &mut self.current {
@@ -398,13 +736,55 @@ impl eframe::App for RvwApp {
                 ctx.request_repaint_after(cur.anim.time_to_next().max(Duration::from_millis(1)));
             }
         }
+
+        // Track the window size for persistence (skip fullscreen).
+        let (size, fullscreen) = ctx.input(|i| {
+            (
+                i.viewport().inner_rect.map(|r| r.size()),
+                i.viewport().fullscreen.unwrap_or(false),
+            )
+        });
+        if let Some(size) = size {
+            if !fullscreen && size.x > 0.0 && size.y > 0.0 {
+                self.settings.window_size = Some((size.x, size.y));
+            }
+        }
+        self.settings.slide_interval_secs = self.slideshow.interval().as_secs_f64();
     }
 
-    /// Painting only (the eframe 0.35 split): the given root `Ui` has no
-    /// margin or background, so we fill it black ourselves.
+    /// Painting only (the eframe 0.35 split): manual layout of the image
+    /// area, thumbnail bar and EXIF panel inside the root `Ui`.
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        ui.painter()
-            .rect_filled(ui.max_rect(), 0.0, Color32::BLACK);
-        self.draw_image_area(ui, Instant::now());
+        let full = ui.max_rect();
+        ui.painter().rect_filled(full, 0.0, Color32::BLACK);
+
+        let mut content = full;
+        if self.settings.show_thumbnails && self.list.is_some() {
+            let bar = Rect::from_min_max(
+                Pos2::new(full.left(), full.bottom() - THUMB_BAR_H),
+                full.right_bottom(),
+            );
+            content = Rect::from_min_max(full.min, Pos2::new(full.right(), bar.top()));
+            self.draw_thumb_bar(ui, bar);
+        }
+        if self.settings.show_exif && self.current.is_some() {
+            let panel = Rect::from_min_max(
+                Pos2::new(full.right() - EXIF_PANEL_W, content.top()),
+                Pos2::new(full.right(), content.bottom()),
+            );
+            content = Rect::from_min_max(content.min, Pos2::new(panel.left(), content.bottom()));
+            self.draw_exif_panel(ui, panel);
+        }
+
+        self.draw_image_area(ui, content, Instant::now());
+
+        if self.show_help {
+            self.draw_help(ui, full);
+        }
+    }
+
+    /// Persist settings on shutdown (wgpu backend: no-GL `on_exit`).
+    fn on_exit(&mut self) {
+        crate::settings::save(&self.settings);
     }
 }

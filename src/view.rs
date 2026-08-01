@@ -118,6 +118,10 @@ impl ViewTransform {
         self.rotation = (self.rotation + 1) % 4;
     }
 
+    pub fn rotate_ccw(&mut self) {
+        self.rotation = (self.rotation + 3) % 4;
+    }
+
     /// Screen rect of the unrotated image; the mesh applies the rotation
     /// around this rect's centre.
     pub fn image_rect(&self, img: Vec2, avail: Rect) -> Rect {
